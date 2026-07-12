@@ -1,31 +1,82 @@
-# CalibrationQtApp
+# 双目相机内外参与手眼标定工具
 
-Standalone Qt Widgets calibration tool.
+CalibrationQtApp 是一款基于 Qt Widgets 和 OpenCV 的 Windows 桌面标定软件，用于从棋盘格图像计算双目相机内参、畸变参数和左右相机外参，并可结合机器人位姿完成手眼标定。
 
-The application is intentionally isolated from the original Crosslaser project. The calibration logic was copied into `src/CalibrationCore.*` and the project links OpenCV from `third_party/opencv` by relative path. Qt is expected at `D:/Qt/Qt5.13.0/5.13.0/msvc2017_64`.
+## 主要功能
 
-## Build
+- 扫描并按自然顺序配对左、右相机图像。
+- 检测棋盘格内角点，并显示左右图像检测预览。
+- 统计每帧图像的角点状态、清晰度和平均灰度。
+- 根据角点检测、图像质量和重投影误差给出重拍建议。
+- 标定左右相机内参矩阵和畸变系数。
+- 计算双目旋转矩阵、平移向量、本质矩阵、基础矩阵及立体校正参数。
+- 读取机器人位姿并计算相机到机器人法兰的手眼变换。
+- 将结果保存为 OpenCV YAML 文件和文本报告。
 
-Build with MSBuild:
+## 输入数据
 
-```bat
-build_release.bat
-```
+### 双目图像
 
-If MSBuild is unavailable or stalls, use the direct compiler fallback:
+- 左、右相机图像分别存放在两个文件夹中。
+- 支持 BMP、PNG、JPG/JPEG、TIF/TIFF 格式。
+- 软件会对文件名进行自然排序，再按顺序将左右图像一一配对。
+- 建议左右图像数量、分辨率和采集顺序保持一致，并使用包含相同序号的文件名。
+- 左图文件名可使用 L 或 left 前缀，右图可使用 R 或 right 前缀。
 
-```bat
-build_manual.bat
-```
+### 标定板参数
 
-The executable is written to `bin/CalibrationQtApp.exe`.
+- 内角点行数、列数：填写棋盘格内部交点数量，不是方格数量。
+- 方格边长：填写相邻角点的实际距离，默认单位为毫米。
 
-## Runtime
+为提高标定稳定性，建议采集多组不同距离、角度和画面位置的图像，避免标定板始终平行于相机或只出现在画面中央。
 
-Run:
+### 机器人位姿（可选）
 
-```powershell
-.\deploy_runtime.ps1
-```
+机器人位姿用于手眼标定；未选择位姿文件时，软件只执行相机标定。
 
-This copies the Qt runtime DLLs and `platforms/qwindows.dll` beside the executable. OpenCV runtime DLLs are already expected under `bin/`.
+- 支持直接选择 .txt、.csv 文件，也可以选择包含位姿文件的文件夹。
+- 每个有效数据行包含 6 个数值：
+
+    x y z rx ry rz
+
+- 数值之间可以使用空格、制表符、逗号或分号分隔。
+- rx、ry、rz 为绕 X、Y、Z 轴的 RPY 角，单位为度。
+- 平移量应与标定板方格边长使用相同单位，通常为毫米。
+- 位姿行必须与图像对按相同顺序一一对应。
+
+## 使用流程
+
+1. 选择左相机图像文件夹和右相机图像文件夹。
+2. 如需手眼标定，选择机器人位姿文件或文件夹。
+3. 选择输出文件夹，设置棋盘格内角点行列数和方格边长。
+4. 点击“扫描输入”，检查左右图像数量和位姿数量。
+5. 点击“检测角点”，在表格和预览区检查检测结果及重拍建议。
+6. 排除明显异常图像后，点击“开始标定”。
+7. 在结果区查看误差指标和标定矩阵，并在输出文件夹中获取结果文件。
+
+## 输出结果
+
+### calibration_result.yml
+
+供 OpenCV 或其他程序直接读取，主要包含：
+
+- 左、右相机内参矩阵及畸变系数；
+- 双目 R、T、E、F；
+- 立体校正矩阵 R1、R2、P1、P2、Q；
+- 单目 RMS、双目 RMS 和平均极线误差；
+- 手眼标定矩阵 R_cam2flange、t_cam2flange、T_cam2flange；
+- 建议重拍的帧序号。
+
+### calibration_report.txt
+
+供人工检查，包含标定参数、有效帧数量、误差统计、运行日志和每帧图像质量明细。
+
+“建议重拍”通常表示该帧存在角点检测失败、左右图像尺寸不一致、图像明显模糊、过暗、过亮，或重投影误差异常等情况。
+
+## 构建与运行
+
+项目面向 Windows x64，使用 Visual Studio 2022、Qt 5.13.0 和 OpenCV 4.10。OpenCV 头文件、库文件及 Release 运行库位于 third_party/opencv。
+
+建议使用 Release 配置运行 build_release.bat。生成的程序位于 bin/CalibrationQtApp.exe，首次运行前可执行 deploy_runtime.ps1 部署 Qt 运行库。
+
+项目文件当前使用 D:\Qt\Qt5.13.0\5.13.0\msvc2017_64 作为 Qt 路径；如果本机安装位置不同，需要同步修改项目配置或部署脚本中的路径。
