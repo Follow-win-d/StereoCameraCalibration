@@ -1,0 +1,34 @@
+# Visual Studio / Qt build artifacts
+/.vs/
+/bin/
+/build/
+/debug/
+/release/
+
+# Compiler and linker outputs
+*.obj
+*.pdb
+*.ilk
+*.idb
+*.tlog
+*.lastbuildstate
+
+# User-specific IDE files
+*.vcxproj.user
+*.user
+*.suo
+
+# qmake-generated files
+Makefile*
+.qmake.stash
+moc_*
+ui_*
+qrc_*
+
+# Local agent metadata
+/.agents/
+/.codex/
+
+# Operating-system files
+Thumbs.db
+Desktop.ini
