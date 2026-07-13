@@ -1,6 +1,7 @@
 param(
     [string]$QtBin = "D:\Qt\Qt5.13.0\5.13.0\msvc2017_64\bin",
     [string]$QtPlugins = "D:\Qt\Qt5.13.0\5.13.0\msvc2017_64\plugins",
+    [string]$OpenCvBin = ".\third_party\opencv\x64\vc16\bin",
     [string]$Target = ".\bin"
 )
 
@@ -24,5 +25,7 @@ foreach ($dll in $imageDlls) {
         Copy-Item -LiteralPath $source -Destination (Join-Path $Target ("imageformats\" + $dll)) -Force
     }
 }
+
+Copy-Item -LiteralPath (Join-Path $OpenCvBin "opencv_world4100.dll") -Destination (Join-Path $Target "opencv_world4100.dll") -Force
 
 Write-Host "Runtime files copied to $Target"

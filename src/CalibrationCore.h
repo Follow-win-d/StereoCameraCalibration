@@ -9,8 +9,8 @@ namespace calibapp
 {
 enum class PoseType
 {
-    RpyXyz,
-    EulerZyz
+    RokaeAbcXyz,
+    KukaAbcZyx
 };
 
 struct CalibrationOptions
@@ -20,7 +20,16 @@ struct CalibrationOptions
     double squareWidth = 3.0;
     double squareHeight = 3.0;
     cv::Size searchWindow = cv::Size(15, 15);
-    bool useStereoRectificationForHandEye = false;
+    PoseType robotPoseType = PoseType::RokaeAbcXyz;
+    double monoRmsThresholdPx = 1.0;
+    double monoFrameRmsThresholdPx = 1.5;
+    double stereoRmsThresholdPx = 1.0;
+    double epipolarErrorThresholdPx = 1.0;
+    double frameEpipolarErrorThresholdPx = 1.5;
+    double handEyeTranslationMeanThresholdMm = 2.0;
+    double handEyeTranslationMaxThresholdMm = 5.0;
+    double handEyeRotationMeanThresholdDeg = 0.6;
+    double handEyeRotationMaxThresholdDeg = 1.5;
 };
 
 struct FrameInput
@@ -52,6 +61,13 @@ struct FrameReport
     double leftReprojectionRms = -1.0;
     double rightReprojectionRms = -1.0;
     double pnpReprojectionRms = -1.0;
+    double stereoEpipolarErrorPx = -1.0;
+    double handEyeTranslationConsistencyMm = -1.0;
+    double handEyeRotationConsistencyDeg = -1.0;
+    bool leftCornerOrderReversed = false;
+    bool rightCornerOrderReversed = false;
+    bool leftCornerOrderResolved = false;
+    bool rightCornerOrderResolved = false;
     bool recommendedRetake = false;
     std::string message;
     cv::Mat leftPreview;
@@ -75,6 +91,7 @@ struct MonoResult
 
 struct StereoResult
 {
+    bool computed = false;
     bool success = false;
     MonoResult left;
     MonoResult right;
@@ -90,16 +107,25 @@ struct StereoResult
     cv::Size imageSize;
     double stereoRms = -1.0;
     double meanEpipolarErrorPx = -1.0;
+    double maxEpipolarErrorPx = -1.0;
     int validPairs = 0;
+    int orderResolvedPairs = 0;
+    std::vector<int> rightCornerOrderReversedIndices;
+    std::vector<int> relativeCornerOrderAdjustedIndices;
+    std::string qualityMessage;
 };
 
 struct HandEyeResult
 {
+    bool computed = false;
     bool success = false;
     std::string methodName;
     cv::Mat R_cam2flange;
     cv::Mat t_cam2flange;
     cv::Mat T_cam2flange;
+    cv::Mat R_rectifiedCam2flange;
+    cv::Mat t_rectifiedCam2flange;
+    cv::Mat T_rectifiedCam2flange;
     double score = -1.0;
     double transMean = -1.0;
     double transStd = -1.0;
@@ -109,6 +135,10 @@ struct HandEyeResult
     double rotMaxDeg = -1.0;
     int validFrames = 0;
     bool usedStereoRectification = false;
+    bool motionDiversityPassed = false;
+    double maxRelativeRotationDeg = -1.0;
+    double maxRotationAxisSeparationDeg = -1.0;
+    std::string qualityMessage;
 };
 
 struct CalibrationResult
@@ -143,6 +173,7 @@ public:
 
     static bool saveOpenCvYaml(
         const std::string& filePath,
+        const CalibrationOptions& options,
         const CalibrationResult& result,
         std::string& errorMessage);
 

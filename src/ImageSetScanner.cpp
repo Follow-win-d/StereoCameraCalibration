@@ -17,23 +17,24 @@ QStringList imageFilters()
     return QStringList() << "*.bmp" << "*.png" << "*.jpg" << "*.jpeg" << "*.tif" << "*.tiff";
 }
 
-int firstNumber(const QString& text)
+int lastNumber(const QString& text)
 {
     QRegularExpression re("(\\d+)");
-    QRegularExpressionMatch match = re.match(text);
-    if (match.hasMatch())
+    QRegularExpressionMatchIterator matches = re.globalMatch(text);
+    int value = -1;
+    while (matches.hasNext())
     {
-        return match.captured(1).toInt();
+        value = matches.next().captured(1).toInt();
     }
-    return -1;
+    return value;
 }
 
 bool naturalLess(const QString& lhs, const QString& rhs)
 {
     const QFileInfo li(lhs);
     const QFileInfo ri(rhs);
-    const int ln = firstNumber(li.baseName());
-    const int rn = firstNumber(ri.baseName());
+    const int ln = lastNumber(li.baseName());
+    const int rn = lastNumber(ri.baseName());
     if (ln >= 0 && rn >= 0 && ln != rn)
     {
         return ln < rn;

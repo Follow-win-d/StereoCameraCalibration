@@ -61,6 +61,10 @@ MainWindow::MainWindow(QWidget* parent)
     leftFolderEdit_ = new QLineEdit;
     rightFolderEdit_ = new QLineEdit;
     posePathEdit_ = new QLineEdit;
+    posePathEdit_->setToolTip(
+        "位姿必须表示同一个刚性末端坐标系相对固定参考系。\n"
+        "若导出的是 TCP/end 位姿，手眼结果就是相机到 TCP/end；"
+        "只有导出法兰位姿时才表示相机到物理法兰。");
     outputFolderEdit_ = new QLineEdit;
 
     QPushButton* leftBrowse = makeBrowseButton();
@@ -80,7 +84,17 @@ MainWindow::MainWindow(QWidget* parent)
     squareSpin_->setValue(3.0);
     squareSpin_->setSuffix(" mm");
 
-    stereoRectCheck_ = new QCheckBox("手眼标定使用双目立体校正");
+    robotPoseTypeCombo_ = new QComboBox;
+    robotPoseTypeCombo_->addItem(
+        "珞石：A/B/C 分别绕 X/Y/Z",
+        static_cast<int>(PoseType::RokaeAbcXyz));
+    robotPoseTypeCombo_->addItem(
+        "KUKA：A/B/C 分别绕 Z/Y/X",
+        static_cast<int>(PoseType::KukaAbcZyx));
+    robotPoseTypeCombo_->setCurrentIndex(0);
+    robotPoseTypeCombo_->setToolTip(
+        "位姿行为 X Y Z A B C，角度单位为度。\n"
+        "珞石：Rz(C) * Ry(B) * Rx(A)；KUKA：Rz(A) * Ry(B) * Rx(C)。");
     saveYamlCheck_ = new QCheckBox("保存 OpenCV YAML 文件");
     saveYamlCheck_->setChecked(true);
     saveTxtCheck_ = new QCheckBox("保存 TXT 报告");
@@ -94,7 +108,7 @@ MainWindow::MainWindow(QWidget* parent)
     inputLayout->addWidget(new QLabel("右相机图像文件夹"), 1, 0);
     inputLayout->addWidget(rightFolderEdit_, 1, 1);
     inputLayout->addWidget(rightBrowse, 1, 2);
-    inputLayout->addWidget(new QLabel("机器人位姿文件或文件夹"), 2, 0);
+    inputLayout->addWidget(new QLabel("机器人末端位姿文件或文件夹"), 2, 0);
     inputLayout->addWidget(posePathEdit_, 2, 1);
     inputLayout->addWidget(poseBrowse, 2, 2);
     inputLayout->addWidget(new QLabel("输出文件夹"), 3, 0);
@@ -109,7 +123,8 @@ MainWindow::MainWindow(QWidget* parent)
     paramLayout->addWidget(colsSpin_, 0, 3);
     paramLayout->addWidget(new QLabel("方格边长"), 0, 4);
     paramLayout->addWidget(squareSpin_, 0, 5);
-    paramLayout->addWidget(stereoRectCheck_, 1, 0, 1, 3);
+    paramLayout->addWidget(new QLabel("机器人 ABC 角定义"), 1, 0);
+    paramLayout->addWidget(robotPoseTypeCombo_, 1, 1, 1, 2);
     paramLayout->addWidget(saveYamlCheck_, 1, 3);
     paramLayout->addWidget(saveTxtCheck_, 1, 4);
 
@@ -126,10 +141,11 @@ MainWindow::MainWindow(QWidget* parent)
     actionLayout->addStretch(1);
 
     frameTable_ = new QTableWidget;
-    frameTable_->setColumnCount(9);
+    frameTable_->setColumnCount(14);
     frameTable_->setHorizontalHeaderLabels(QStringList()
-        << "序号" << "左图角点" << "右图角点" << "左图清晰度" << "右图清晰度"
-        << "左图平均灰度" << "右图平均灰度" << "建议重拍" << "说明");
+        << "序号" << "左图角点" << "右图角点" << "左序180°" << "右序180°"
+        << "左图清晰度" << "右图清晰度" << "左图平均灰度" << "右图平均灰度"
+        << "极线误差(px)" << "手眼平移(mm)" << "手眼旋转(°)" << "建议重拍" << "说明");
     frameTable_->horizontalHeader()->setSectionResizeMode(QHeaderView::Interactive);
     frameTable_->horizontalHeader()->setStretchLastSection(true);
     frameTable_->setSelectionBehavior(QAbstractItemView::SelectRows);
@@ -198,7 +214,7 @@ UiRequest MainWindow::makeRequest() const
     request.boardRows = rowsSpin_->value();
     request.boardColumns = colsSpin_->value();
     request.squareSizeMm = squareSpin_->value();
-    request.useStereoRectification = stereoRectCheck_->isChecked();
+    request.robotPoseType = static_cast<PoseType>(robotPoseTypeCombo_->currentData().toInt());
     request.saveYaml = saveYamlCheck_->isChecked();
     request.saveText = saveTxtCheck_->isChecked();
     return request;
@@ -231,11 +247,12 @@ void MainWindow::browsePosePath()
 void MainWindow::refreshScanSummary()
 {
     const ScanResult scan = service_.scanInputs(makeRequest());
-    QString summary = QString("左图数量：%1 | 右图数量：%2 | 位姿文件：%3 | 位姿数量：%4")
+    QString summary = QString("左图数量：%1 | 右图数量：%2 | 位姿文件：%3 | 位姿数量：%4 | 姿态定义：%5")
         .arg(scan.leftImages.size())
         .arg(scan.rightImages.size())
         .arg(scan.poseFile.isEmpty() ? "无" : scan.poseFile)
-        .arg(scan.poseCount);
+        .arg(scan.poseCount)
+        .arg(robotPoseTypeCombo_->currentText());
     if (!scan.warnings.isEmpty())
     {
         summary += " | 警告：" + scan.warnings.join("；");
@@ -300,10 +317,16 @@ void MainWindow::populateTable(const CalibrationResult& result)
             << QString::number(frame.displayIndex)
             << yesNo(frame.leftCornersFound)
             << (frame.rightPath.empty() ? "-" : yesNo(frame.rightCornersFound))
+            << (frame.leftCornerOrderResolved ? yesNo(frame.leftCornerOrderReversed) : "未解析")
+            << (frame.rightPath.empty() ? "-" :
+                (frame.rightCornerOrderResolved ? yesNo(frame.rightCornerOrderReversed) : "未解析"))
             << QString::number(frame.leftBlur, 'f', 1)
             << QString::number(frame.rightBlur, 'f', 1)
             << QString::number(frame.leftMean, 'f', 1)
             << QString::number(frame.rightMean, 'f', 1)
+            << QString::number(frame.stereoEpipolarErrorPx, 'f', 3)
+            << QString::number(frame.handEyeTranslationConsistencyMm, 'f', 3)
+            << QString::number(frame.handEyeRotationConsistencyDeg, 'f', 3)
             << yesNo(frame.recommendedRetake)
             << QString::fromStdString(frame.message);
         for (int col = 0; col < values.size(); ++col)
@@ -349,7 +372,9 @@ void MainWindow::setPreviewImages(const cv::Mat& left, const cv::Mat& right)
 void MainWindow::setResultText(const CalibrationResult& result)
 {
     std::ostringstream out;
-    out << "标定成功：" << yesNoUtf8(result.success) << "\n\n";
+    out << "整体质量通过：" << yesNoUtf8(result.success) << "\n";
+    const QByteArray poseTypeText = robotPoseTypeCombo_->currentText().toUtf8();
+    out << "机器人姿态定义：" << poseTypeText.constData() << "\n\n";
     out << "左相机单目标定成功：" << yesNoUtf8(result.monoLeft.success)
         << "，有效帧数：" << result.monoLeft.validFrames
         << "，RMS：" << result.monoLeft.rms << "\n";
@@ -360,18 +385,34 @@ void MainWindow::setResultText(const CalibrationResult& result)
         << "，RMS：" << result.monoRight.rms << "\n";
     appendMat(out, "右相机内参矩阵 CameraMatrix_R", result.monoRight.cameraMatrix);
     appendMat(out, "右相机畸变系数 DistCoeffs_R", result.monoRight.distCoeffs);
-    out << "\n双目标定成功：" << yesNoUtf8(result.stereo.success)
+    out << "\n双目已求解：" << yesNoUtf8(result.stereo.computed)
+        << "，质量通过：" << yesNoUtf8(result.stereo.success)
         << "，有效图像对：" << result.stereo.validPairs
         << "，RMS：" << result.stereo.stereoRms
-        << "，平均极线误差（px）：" << result.stereo.meanEpipolarErrorPx << "\n";
+        << "，平均/最大极线误差（px）：" << result.stereo.meanEpipolarErrorPx
+        << " / " << result.stereo.maxEpipolarErrorPx << "\n";
+    out << "双目质量说明：" << result.stereo.qualityMessage << "\n";
+    out << "180°方向已解析图像对：" << result.stereo.orderResolvedPairs
+        << " / " << result.stereo.validPairs << "\n";
+    out << "左右角点相对方向已自动调整帧：";
+    for (int index : result.stereo.relativeCornerOrderAdjustedIndices)
+    {
+        out << " " << index;
+    }
+    out << "\n";
     appendMat(out, "双目旋转矩阵 R", result.stereo.R);
     appendMat(out, "双目平移向量 T", result.stereo.T);
     appendMat(out, "本质矩阵 E", result.stereo.E);
     appendMat(out, "基础矩阵 F", result.stereo.F);
-    out << "\n手眼标定成功：" << yesNoUtf8(result.handEye.success)
+    out << "\n手眼已求解：" << yesNoUtf8(result.handEye.computed)
+        << "，质量通过：" << yesNoUtf8(result.handEye.success)
         << "，方法：" << result.handEye.methodName
         << "，有效帧数：" << result.handEye.validFrames
-        << "，使用双目立体校正：" << yesNoUtf8(result.handEye.usedStereoRectification) << "\n";
+        << "，坐标系：原始左相机" << "\n";
+    out << "手眼质量说明：" << result.handEye.qualityMessage << "\n";
+    out << "多轴运动充分：" << yesNoUtf8(result.handEye.motionDiversityPassed)
+        << "，最大相对旋转：" << result.handEye.maxRelativeRotationDeg
+        << "°，最大旋转轴夹角：" << result.handEye.maxRotationAxisSeparationDeg << "°\n";
     out << "手眼平移一致性（均值/标准差/最大值，mm）："
         << result.handEye.transMean << " / "
         << result.handEye.transStd << " / "
@@ -383,6 +424,9 @@ void MainWindow::setResultText(const CalibrationResult& result)
     appendMat(out, "手眼旋转矩阵 R_cam2flange", result.handEye.R_cam2flange);
     appendMat(out, "手眼平移向量 t_cam2flange", result.handEye.t_cam2flange);
     appendMat(out, "手眼齐次矩阵 T_cam2flange", result.handEye.T_cam2flange);
+    appendMat(out, "校正左相机到位姿末端 T_rectifiedCam2flange（供 Q 重建结果使用）",
+        result.handEye.T_rectifiedCam2flange);
+    out << "注意：若输入的是 TCP/end 位姿，旧字段 cam2flange 的实际含义是 camera→TCP/end。\n";
 
     out << "\n建议重拍帧序号：";
     if (result.retakeFrameIndices.empty())

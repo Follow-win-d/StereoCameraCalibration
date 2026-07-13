@@ -3,6 +3,7 @@
 #include "CalibrationService.h"
 
 #include <QCheckBox>
+#include <QComboBox>
 #include <QDoubleSpinBox>
 #include <QLabel>
 #include <QLineEdit>
@@ -42,7 +43,7 @@ private:
     QSpinBox* rowsSpin_ = nullptr;
     QSpinBox* colsSpin_ = nullptr;
     QDoubleSpinBox* squareSpin_ = nullptr;
-    QCheckBox* stereoRectCheck_ = nullptr;
+    QComboBox* robotPoseTypeCombo_ = nullptr;
     QCheckBox* saveYamlCheck_ = nullptr;
     QCheckBox* saveTxtCheck_ = nullptr;
     QLabel* summaryLabel_ = nullptr;

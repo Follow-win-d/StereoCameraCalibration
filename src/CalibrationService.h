@@ -16,7 +16,7 @@ struct UiRequest
     int boardRows = 11;
     int boardColumns = 8;
     double squareSizeMm = 3.0;
-    bool useStereoRectification = false;
+    PoseType robotPoseType = PoseType::RokaeAbcXyz;
     bool saveYaml = true;
     bool saveText = true;
 };
@@ -31,7 +31,10 @@ public:
 
 private:
     CalibrationOptions makeOptions(const UiRequest& request) const;
-    std::vector<FrameInput> makeFrames(const ScanResult& scan) const;
-    std::vector<RobotPose> readRobotPoses(const ScanResult& scan, QString& errorMessage) const;
+    std::vector<FrameInput> makeFrames(const ScanResult& scan, QString& errorMessage) const;
+    std::vector<RobotPose> readRobotPoses(
+        const ScanResult& scan,
+        PoseType poseType,
+        QString& errorMessage) const;
 };
 }

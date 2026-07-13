@@ -29,6 +29,13 @@ struct HandEyeQuality
     std::vector<double> frameRotMean;
 };
 
+struct MotionDiversity
+{
+    bool passed = false;
+    double maxRelativeRotationDeg = 0.0;
+    double maxAxisSeparationDeg = 0.0;
+};
+
 void addLog(CalibrationResult& result, const std::string& line)
 {
     result.logs.push_back(line);
@@ -56,13 +63,129 @@ std::vector<cv::Point3f> buildChessboardObjectPoints(cv::Size boardSize, double 
     return objectPoints;
 }
 
+bool disambiguateChessboardCornerOrder(
+    const cv::Mat& gray,
+    cv::Size boardSize,
+    std::vector<cv::Point2f>& corners,
+    bool& reversed)
+{
+    reversed = false;
+    if (gray.empty() || boardSize.width < 2 || boardSize.height < 2 ||
+        corners.size() != static_cast<size_t>(boardSize.area()))
+    {
+        return false;
+    }
+
+    // A 180-degree reversal swaps these two inner cells. They have opposite
+    // colors only when rows + columns is odd, which gives a deterministic
+    // board origin without assuming that the cameras are nearly parallel.
+    if ((boardSize.width + boardSize.height) % 2 == 0)
+    {
+        return false;
+    }
+
+    const int width = boardSize.width;
+    const double horizontalPitch = cv::norm(corners[1] - corners[0]);
+    const double verticalPitch = cv::norm(corners[width] - corners[0]);
+    int patchSide = static_cast<int>(std::round(std::min(horizontalPitch, verticalPitch) * 0.18));
+    patchSide = std::max(5, std::min(31, patchSide));
+    if (patchSide % 2 == 0)
+    {
+        ++patchSide;
+    }
+
+    const auto cellMean = [&](int row, int col, double& value)
+    {
+        const int topLeft = row * width + col;
+        const cv::Point2f center =
+            (corners[topLeft] + corners[topLeft + 1] +
+             corners[topLeft + width] + corners[topLeft + width + 1]) * 0.25f;
+        cv::Mat patch;
+        cv::getRectSubPix(gray, cv::Size(patchSide, patchSide), center, patch);
+        if (patch.empty())
+        {
+            return false;
+        }
+        value = cv::mean(patch)[0];
+        return true;
+    };
+
+    const int cellRows = boardSize.height - 1;
+    const int cellCols = boardSize.width - 1;
+    int positiveVotes = 0;
+    int negativeVotes = 0;
+    for (int row = 0; row < cellRows; ++row)
+    {
+        for (int col = 0; col < cellCols; ++col)
+        {
+            const int oppositeRow = cellRows - 1 - row;
+            const int oppositeCol = cellCols - 1 - col;
+            const int index = row * cellCols + col;
+            const int oppositeIndex = oppositeRow * cellCols + oppositeCol;
+            if (index >= oppositeIndex)
+            {
+                continue;
+            }
+
+            double currentMean = 0.0;
+            double oppositeMean = 0.0;
+            if (!cellMean(row, col, currentMean) ||
+                !cellMean(oppositeRow, oppositeCol, oppositeMean))
+            {
+                continue;
+            }
+
+            const double signedContrast = (row + col) % 2 == 0
+                ? oppositeMean - currentMean
+                : currentMean - oppositeMean;
+            if (std::fabs(signedContrast) < 15.0)
+            {
+                continue;
+            }
+            if (signedContrast > 0.0)
+            {
+                ++positiveVotes;
+            }
+            else
+            {
+                ++negativeVotes;
+            }
+        }
+    }
+
+    const int validVotes = positiveVotes + negativeVotes;
+    const int winningVotes = std::max(positiveVotes, negativeVotes);
+    if (validVotes < 5 || winningVotes < static_cast<int>(std::ceil(validVotes * 0.7)))
+    {
+        return false;
+    }
+
+    // Canonical origin: the cell immediately inside corner zero is dark.
+    if (negativeVotes > positiveVotes)
+    {
+        std::reverse(corners.begin(), corners.end());
+        reversed = true;
+    }
+    return true;
+}
+
 bool findChessboardCornersRobust(
     const cv::Mat& image,
     cv::Size boardSize,
     cv::Size searchWindow,
-    std::vector<cv::Point2f>& corners)
+    std::vector<cv::Point2f>& corners,
+    bool* orderReversed = nullptr,
+    bool* orderResolved = nullptr)
 {
     corners.clear();
+    if (orderReversed)
+    {
+        *orderReversed = false;
+    }
+    if (orderResolved)
+    {
+        *orderResolved = false;
+    }
     if (image.empty())
     {
         return false;
@@ -82,25 +205,38 @@ bool findChessboardCornersRobust(
         gray = image;
     }
 
+    bool found = false;
 #if CV_VERSION_MAJOR >= 4
-    if (cv::findChessboardCornersSB(gray, boardSize, corners, cv::CALIB_CB_NORMALIZE_IMAGE))
-    {
-        return true;
-    }
+    found = cv::findChessboardCornersSB(gray, boardSize, corners, cv::CALIB_CB_NORMALIZE_IMAGE);
 #endif
 
-    const int flags = cv::CALIB_CB_ADAPTIVE_THRESH | cv::CALIB_CB_NORMALIZE_IMAGE | cv::CALIB_CB_FILTER_QUADS;
-    if (!cv::findChessboardCorners(gray, boardSize, corners, flags))
+    if (!found)
     {
-        return false;
+        const int flags = cv::CALIB_CB_ADAPTIVE_THRESH | cv::CALIB_CB_NORMALIZE_IMAGE | cv::CALIB_CB_FILTER_QUADS;
+        found = cv::findChessboardCorners(gray, boardSize, corners, flags);
+        if (!found)
+        {
+            return false;
+        }
+
+        cv::cornerSubPix(
+            gray,
+            corners,
+            searchWindow,
+            cv::Size(-1, -1),
+            cv::TermCriteria(cv::TermCriteria::COUNT + cv::TermCriteria::EPS, 60, 1e-4));
     }
 
-    cv::cornerSubPix(
-        gray,
-        corners,
-        searchWindow,
-        cv::Size(-1, -1),
-        cv::TermCriteria(cv::TermCriteria::COUNT + cv::TermCriteria::EPS, 60, 1e-4));
+    bool reversed = false;
+    const bool resolved = disambiguateChessboardCornerOrder(gray, boardSize, corners, reversed);
+    if (orderReversed)
+    {
+        *orderReversed = reversed;
+    }
+    if (orderResolved)
+    {
+        *orderResolved = resolved;
+    }
     return true;
 }
 
@@ -236,7 +372,12 @@ HandEyeQuality evaluateHandEyeFixedTargetConsistency(
 double computeMeanEpipolarErrorPx(
     const std::vector<std::vector<cv::Point2f>>& leftPoints,
     const std::vector<std::vector<cv::Point2f>>& rightPoints,
-    const cv::Mat& fundamental)
+    const cv::Mat& fundamental,
+    const cv::Mat& leftCameraMatrix,
+    const cv::Mat& leftDistCoeffs,
+    const cv::Mat& rightCameraMatrix,
+    const cv::Mat& rightDistCoeffs,
+    std::vector<double>* frameErrors = nullptr)
 {
     if (leftPoints.empty() || leftPoints.size() != rightPoints.size() || fundamental.empty())
     {
@@ -245,65 +386,98 @@ double computeMeanEpipolarErrorPx(
 
     double totalErr = 0.0;
     size_t totalCount = 0;
+    if (frameErrors)
+    {
+        frameErrors->clear();
+    }
     for (size_t i = 0; i < leftPoints.size(); ++i)
     {
+        std::vector<cv::Point2f> undistortedLeft;
+        std::vector<cv::Point2f> undistortedRight;
+        cv::undistortPoints(leftPoints[i], undistortedLeft, leftCameraMatrix, leftDistCoeffs,
+            cv::noArray(), leftCameraMatrix);
+        cv::undistortPoints(rightPoints[i], undistortedRight, rightCameraMatrix, rightDistCoeffs,
+            cv::noArray(), rightCameraMatrix);
+
         std::vector<cv::Vec3f> linesInRight;
         std::vector<cv::Vec3f> linesInLeft;
-        cv::computeCorrespondEpilines(leftPoints[i], 1, fundamental, linesInRight);
-        cv::computeCorrespondEpilines(rightPoints[i], 2, fundamental, linesInLeft);
+        cv::computeCorrespondEpilines(undistortedLeft, 1, fundamental, linesInRight);
+        cv::computeCorrespondEpilines(undistortedRight, 2, fundamental, linesInLeft);
 
-        for (size_t j = 0; j < leftPoints[i].size(); ++j)
+        double frameTotal = 0.0;
+        for (size_t j = 0; j < undistortedLeft.size(); ++j)
         {
             const cv::Vec3f lr = linesInRight[j];
             const cv::Vec3f ll = linesInLeft[j];
-            const double errR = std::fabs(lr[0] * rightPoints[i][j].x + lr[1] * rightPoints[i][j].y + lr[2]) /
+            const double errR = std::fabs(lr[0] * undistortedRight[j].x + lr[1] * undistortedRight[j].y + lr[2]) /
                 std::sqrt(lr[0] * lr[0] + lr[1] * lr[1]);
-            const double errL = std::fabs(ll[0] * leftPoints[i][j].x + ll[1] * leftPoints[i][j].y + ll[2]) /
+            const double errL = std::fabs(ll[0] * undistortedLeft[j].x + ll[1] * undistortedLeft[j].y + ll[2]) /
                 std::sqrt(ll[0] * ll[0] + ll[1] * ll[1]);
-            totalErr += 0.5 * (errL + errR);
+            const double error = 0.5 * (errL + errR);
+            totalErr += error;
+            frameTotal += error;
             ++totalCount;
+        }
+        if (frameErrors)
+        {
+            frameErrors->push_back(undistortedLeft.empty()
+                ? std::numeric_limits<double>::infinity()
+                : frameTotal / static_cast<double>(undistortedLeft.size()));
         }
     }
 
     return totalCount > 0 ? totalErr / static_cast<double>(totalCount) : std::numeric_limits<double>::infinity();
 }
 
+cv::Mat rotationXDeg(double angle)
+{
+    const double value = angle * CV_PI / 180.0;
+    return (cv::Mat_<double>(3, 3) <<
+        1, 0, 0,
+        0, std::cos(value), -std::sin(value),
+        0, std::sin(value), std::cos(value));
+}
+
+cv::Mat rotationYDeg(double angle)
+{
+    const double value = angle * CV_PI / 180.0;
+    return (cv::Mat_<double>(3, 3) <<
+        std::cos(value), 0, std::sin(value),
+        0, 1, 0,
+        -std::sin(value), 0, std::cos(value));
+}
+
+cv::Mat rotationZDeg(double angle)
+{
+    const double value = angle * CV_PI / 180.0;
+    return (cv::Mat_<double>(3, 3) <<
+        std::cos(value), -std::sin(value), 0,
+        std::sin(value), std::cos(value), 0,
+        0, 0, 1);
+}
+
 cv::Mat angleToRotationMatrix(double a, double b, double c, PoseType type)
 {
-    const double angA = a * CV_PI / 180.0;
-    const double angB = b * CV_PI / 180.0;
-    const double angC = c * CV_PI / 180.0;
-
-    if (type == PoseType::EulerZyz)
+    if (type == PoseType::KukaAbcZyx)
     {
-        cv::Mat Rz1 = (cv::Mat_<double>(3, 3) <<
-            std::cos(angA), -std::sin(angA), 0,
-            std::sin(angA), std::cos(angA), 0,
-            0, 0, 1);
-        cv::Mat Ry = (cv::Mat_<double>(3, 3) <<
-            std::cos(angB), 0, std::sin(angB),
-            0, 1, 0,
-            -std::sin(angB), 0, std::cos(angB));
-        cv::Mat Rz2 = (cv::Mat_<double>(3, 3) <<
-            std::cos(angC), -std::sin(angC), 0,
-            std::sin(angC), std::cos(angC), 0,
-            0, 0, 1);
-        return Rz1 * Ry * Rz2;
+        // KUKA: A/B/C rotate about Z/Y/X respectively.
+        return rotationZDeg(a) * rotationYDeg(b) * rotationXDeg(c);
     }
 
-    cv::Mat Rz = (cv::Mat_<double>(3, 3) <<
-        std::cos(angA), -std::sin(angA), 0,
-        std::sin(angA), std::cos(angA), 0,
-        0, 0, 1);
-    cv::Mat Ry = (cv::Mat_<double>(3, 3) <<
-        std::cos(angB), 0, std::sin(angB),
-        0, 1, 0,
-        -std::sin(angB), 0, std::cos(angB));
-    cv::Mat Rx = (cv::Mat_<double>(3, 3) <<
-        1, 0, 0,
-        0, std::cos(angC), -std::sin(angC),
-        0, std::sin(angC), std::cos(angC));
-    return Rz * Ry * Rx;
+    // Rokae: A/B/C rotate about X/Y/Z respectively.
+    return rotationZDeg(c) * rotationYDeg(b) * rotationXDeg(a);
+}
+
+const char* poseTypeName(PoseType type)
+{
+    return type == PoseType::KukaAbcZyx ? "KukaAbcZyx" : "RokaeAbcXyz";
+}
+
+const char* poseRotationFormula(PoseType type)
+{
+    return type == PoseType::KukaAbcZyx
+        ? "Rz(A)*Ry(B)*Rx(C)"
+        : "Rz(C)*Ry(B)*Rx(A)";
 }
 
 double laplacianVariance(const cv::Mat& image)
@@ -392,6 +566,81 @@ void mergeRetakeIndex(CalibrationResult& result, int index)
     }
 }
 
+FrameReport* findFrameReport(CalibrationResult& result, int displayIndex)
+{
+    for (FrameReport& report : result.frames)
+    {
+        if (report.displayIndex == displayIndex)
+        {
+            return &report;
+        }
+    }
+    return nullptr;
+}
+
+void markFrameIssue(CalibrationResult& result, int displayIndex, const std::string& issue)
+{
+    mergeRetakeIndex(result, displayIndex);
+    FrameReport* report = findFrameReport(result, displayIndex);
+    if (!report)
+    {
+        return;
+    }
+    report->recommendedRetake = true;
+    if (report->message == "正常")
+    {
+        report->message.clear();
+    }
+    if (!report->message.empty())
+    {
+        report->message += "；";
+    }
+    report->message += issue;
+}
+
+bool isFiniteMatrix(const cv::Mat& matrix)
+{
+    return !matrix.empty() && cv::checkRange(matrix);
+}
+
+MotionDiversity evaluateMotionDiversity(const std::vector<cv::Mat>& rotations)
+{
+    MotionDiversity result;
+    std::vector<cv::Vec3d> axes;
+    for (size_t i = 0; i + 1 < rotations.size(); ++i)
+    {
+        for (size_t j = i + 1; j < rotations.size(); ++j)
+        {
+            const cv::Mat relative = rotations[i].t() * rotations[j];
+            cv::Mat rvec;
+            cv::Rodrigues(relative, rvec);
+            const double angleRad = cv::norm(rvec);
+            const double angleDeg = angleRad * 180.0 / CV_PI;
+            result.maxRelativeRotationDeg = std::max(result.maxRelativeRotationDeg, angleDeg);
+            if (angleDeg >= 5.0 && angleRad > 1e-9)
+            {
+                axes.emplace_back(
+                    rvec.at<double>(0) / angleRad,
+                    rvec.at<double>(1) / angleRad,
+                    rvec.at<double>(2) / angleRad);
+            }
+        }
+    }
+
+    for (size_t i = 0; i + 1 < axes.size(); ++i)
+    {
+        for (size_t j = i + 1; j < axes.size(); ++j)
+        {
+            const double dot = std::clamp(std::fabs(axes[i].dot(axes[j])), 0.0, 1.0);
+            result.maxAxisSeparationDeg = std::max(
+                result.maxAxisSeparationDeg,
+                std::acos(dot) * 180.0 / CV_PI);
+        }
+    }
+    result.passed = result.maxRelativeRotationDeg >= 15.0 && result.maxAxisSeparationDeg >= 15.0;
+    return result;
+}
+
 bool hasRightImages(const std::vector<FrameInput>& frames)
 {
     return std::any_of(frames.begin(), frames.end(), [](const FrameInput& frame)
@@ -455,7 +704,9 @@ MonoResult calibrateMonoFromPoints(
     const std::string& cameraName,
     const std::vector<std::vector<cv::Point3f>>& objectPoints,
     const std::vector<std::vector<cv::Point2f>>& imagePoints,
-    cv::Size imageSize)
+    cv::Size imageSize,
+    double rmsThresholdPx,
+    double frameRmsThresholdPx)
 {
     MonoResult result;
     result.cameraName = cameraName;
@@ -490,7 +741,12 @@ MonoResult calibrateMonoFromPoints(
     const ErrorStats stats = calcStats(result.frameRms);
     result.meanFrameRms = stats.mean;
     result.maxFrameRms = stats.maxValue;
-    result.success = !result.cameraMatrix.empty() && !result.distCoeffs.empty();
+    result.success = isFiniteMatrix(result.cameraMatrix) &&
+        isFiniteMatrix(result.distCoeffs) &&
+        std::isfinite(result.rms) &&
+        result.rms <= rmsThresholdPx &&
+        std::isfinite(result.maxFrameRms) &&
+        result.maxFrameRms <= frameRmsThresholdPx;
     return result;
 }
 
@@ -499,37 +755,31 @@ void markHighReprojectionFrames(
     const std::vector<int>& sourceFrameIndices,
     const std::vector<double>& frameRms,
     const std::vector<FrameInput>& frames,
-    bool leftCamera)
+    bool leftCamera,
+    double thresholdPx = 1.5)
 {
     if (frameRms.empty())
     {
         return;
     }
-    const ErrorStats stats = calcStats(frameRms);
-    const double threshold = std::max(1.0, stats.mean + 2.0 * stats.stddev);
     for (size_t i = 0; i < frameRms.size() && i < sourceFrameIndices.size(); ++i)
     {
-        if (frameRms[i] > threshold)
+        const int inputIndex = sourceFrameIndices[i];
+        FrameReport* report = findFrameReport(result, frames[inputIndex].displayIndex);
+        if (report)
         {
-            const int inputIndex = sourceFrameIndices[i];
-            mergeRetakeIndex(result, frames[inputIndex].displayIndex);
-            for (FrameReport& report : result.frames)
+            if (leftCamera)
             {
-                if (report.displayIndex == frames[inputIndex].displayIndex)
-                {
-                    if (leftCamera)
-                    {
-                        report.leftReprojectionRms = frameRms[i];
-                    }
-                    else
-                    {
-                        report.rightReprojectionRms = frameRms[i];
-                    }
-                    report.recommendedRetake = true;
-                    report.message = "重投影 RMS 过高，建议重拍。";
-                    break;
-                }
+                report->leftReprojectionRms = frameRms[i];
             }
+            else
+            {
+                report->rightReprojectionRms = frameRms[i];
+            }
+        }
+        if (!std::isfinite(frameRms[i]) || frameRms[i] > thresholdPx)
+        {
+            markFrameIssue(result, frames[inputIndex].displayIndex, "单目重投影 RMS 过高");
         }
     }
 }
@@ -575,8 +825,14 @@ StereoResult calibrateStereo(
 
         std::vector<cv::Point2f> leftCorners;
         std::vector<cv::Point2f> rightCorners;
-        const bool leftFound = findChessboardCornersRobust(left, boardSize, options.searchWindow, leftCorners);
-        const bool rightFound = findChessboardCornersRobust(right, boardSize, options.searchWindow, rightCorners);
+        bool leftReversed = false;
+        bool rightReversed = false;
+        bool leftResolved = false;
+        bool rightResolved = false;
+        const bool leftFound = findChessboardCornersRobust(
+            left, boardSize, options.searchWindow, leftCorners, &leftReversed, &leftResolved);
+        const bool rightFound = findChessboardCornersRobust(
+            right, boardSize, options.searchWindow, rightCorners, &rightReversed, &rightResolved);
         if (!leftFound || !rightFound)
         {
             mergeRetakeIndex(aggregate, frames[i].displayIndex);
@@ -587,6 +843,26 @@ StereoResult calibrateStereo(
         leftPoints.push_back(leftCorners);
         rightPoints.push_back(rightCorners);
         sourceIndices.push_back(static_cast<int>(i));
+        if (leftResolved && rightResolved)
+        {
+            ++result.orderResolvedPairs;
+        }
+        if (rightReversed)
+        {
+            result.rightCornerOrderReversedIndices.push_back(frames[i].displayIndex);
+        }
+        if (leftResolved && rightResolved && leftReversed != rightReversed)
+        {
+            result.relativeCornerOrderAdjustedIndices.push_back(frames[i].displayIndex);
+        }
+        FrameReport* report = findFrameReport(aggregate, frames[i].displayIndex);
+        if (report)
+        {
+            report->leftCornerOrderReversed = leftReversed;
+            report->rightCornerOrderReversed = rightReversed;
+            report->leftCornerOrderResolved = leftResolved;
+            report->rightCornerOrderResolved = rightResolved;
+        }
     }
 
     result.validPairs = static_cast<int>(objectPoints.size());
@@ -622,11 +898,19 @@ StereoResult calibrateStereo(
     result.left.meanFrameRms = leftStats.mean;
     result.left.maxFrameRms = leftStats.maxValue;
     result.left.validFrames = result.validPairs;
-    result.left.success = true;
+    result.left.success = isFiniteMatrix(result.left.cameraMatrix) &&
+        isFiniteMatrix(result.left.distCoeffs) &&
+        std::isfinite(result.left.rms) &&
+        result.left.rms <= options.monoRmsThresholdPx &&
+        result.left.maxFrameRms <= options.monoFrameRmsThresholdPx;
     result.right.meanFrameRms = rightStats.mean;
     result.right.maxFrameRms = rightStats.maxValue;
     result.right.validFrames = result.validPairs;
-    result.right.success = true;
+    result.right.success = isFiniteMatrix(result.right.cameraMatrix) &&
+        isFiniteMatrix(result.right.distCoeffs) &&
+        std::isfinite(result.right.rms) &&
+        result.right.rms <= options.monoRmsThresholdPx &&
+        result.right.maxFrameRms <= options.monoFrameRmsThresholdPx;
 
     result.stereoRms = cv::stereoCalibrate(
         objectPoints,
@@ -644,25 +928,86 @@ StereoResult calibrateStereo(
         cv::CALIB_FIX_INTRINSIC,
         criteria);
 
-    result.meanEpipolarErrorPx = computeMeanEpipolarErrorPx(leftPoints, rightPoints, result.F);
-    cv::stereoRectify(
-        result.left.cameraMatrix,
-        result.left.distCoeffs,
-        result.right.cameraMatrix,
-        result.right.distCoeffs,
-        imageSize,
-        result.R,
-        result.T,
-        result.R1,
-        result.R2,
-        result.P1,
-        result.P2,
-        result.Q,
-        cv::CALIB_ZERO_DISPARITY);
+    result.computed = isFiniteMatrix(result.R) && isFiniteMatrix(result.T) &&
+        isFiniteMatrix(result.E) && isFiniteMatrix(result.F) && std::isfinite(result.stereoRms);
+    std::vector<double> frameEpipolarErrors;
+    if (result.computed)
+    {
+        result.meanEpipolarErrorPx = computeMeanEpipolarErrorPx(
+            leftPoints,
+            rightPoints,
+            result.F,
+            result.left.cameraMatrix,
+            result.left.distCoeffs,
+            result.right.cameraMatrix,
+            result.right.distCoeffs,
+            &frameEpipolarErrors);
+        result.maxEpipolarErrorPx = calcStats(frameEpipolarErrors).maxValue;
+        cv::stereoRectify(
+            result.left.cameraMatrix,
+            result.left.distCoeffs,
+            result.right.cameraMatrix,
+            result.right.distCoeffs,
+            imageSize,
+            result.R,
+            result.T,
+            result.R1,
+            result.R2,
+            result.P1,
+            result.P2,
+            result.Q,
+            cv::CALIB_ZERO_DISPARITY);
+    }
 
-    result.success = true;
-    markHighReprojectionFrames(aggregate, sourceIndices, result.left.frameRms, frames, true);
-    markHighReprojectionFrames(aggregate, sourceIndices, result.right.frameRms, frames, false);
+    const bool orderResolved = result.orderResolvedPairs == result.validPairs;
+    result.success = result.computed && result.left.success && result.right.success &&
+        orderResolved &&
+        result.stereoRms <= options.stereoRmsThresholdPx &&
+        std::isfinite(result.meanEpipolarErrorPx) &&
+        result.meanEpipolarErrorPx <= options.epipolarErrorThresholdPx &&
+        std::isfinite(result.maxEpipolarErrorPx) &&
+        result.maxEpipolarErrorPx <= options.frameEpipolarErrorThresholdPx;
+    if (!result.computed)
+    {
+        result.qualityMessage = "双目求解未返回有限矩阵";
+    }
+    else if (!orderResolved)
+    {
+        result.qualityMessage = "部分图像无法可靠确定棋盘180度方向；请使用一奇一偶内角点棋盘或带方向标记的标定板";
+    }
+    else if (!result.left.success || !result.right.success)
+    {
+        result.qualityMessage = "至少一个相机的单目 RMS 超过质量门限";
+    }
+    else if (result.stereoRms > options.stereoRmsThresholdPx ||
+             result.meanEpipolarErrorPx > options.epipolarErrorThresholdPx ||
+             result.maxEpipolarErrorPx > options.frameEpipolarErrorThresholdPx)
+    {
+        std::ostringstream message;
+        message << "双目质量未通过：RMS=" << result.stereoRms
+                << " px，平均/最大极线误差=" << result.meanEpipolarErrorPx
+                << "/" << result.maxEpipolarErrorPx << " px";
+        result.qualityMessage = message.str();
+    }
+
+    for (size_t i = 0; i < frameEpipolarErrors.size() && i < sourceIndices.size(); ++i)
+    {
+        const int inputIndex = sourceIndices[i];
+        FrameReport* report = findFrameReport(aggregate, frames[inputIndex].displayIndex);
+        if (report)
+        {
+            report->stereoEpipolarErrorPx = frameEpipolarErrors[i];
+        }
+        if (!std::isfinite(frameEpipolarErrors[i]) ||
+            frameEpipolarErrors[i] > options.frameEpipolarErrorThresholdPx)
+        {
+            markFrameIssue(aggregate, frames[inputIndex].displayIndex, "双目极线误差过高");
+        }
+    }
+    markHighReprojectionFrames(
+        aggregate, sourceIndices, result.left.frameRms, frames, true, options.monoFrameRmsThresholdPx);
+    markHighReprojectionFrames(
+        aggregate, sourceIndices, result.right.frameRms, frames, false, options.monoFrameRmsThresholdPx);
     return result;
 }
 
@@ -671,12 +1016,14 @@ HandEyeResult calibrateHandEye(
     const CalibrationOptions& options,
     const std::vector<FrameInput>& frames,
     const std::vector<RobotPose>& robotPoses,
-    const MonoResult& monoLeft,
-    const StereoResult& stereo)
+    const MonoResult& monoLeft)
 {
     HandEyeResult result;
-    if (!monoLeft.success || robotPoses.size() < 3)
+    if (!monoLeft.success || robotPoses.size() < 3 || robotPoses.size() != frames.size())
     {
+        result.qualityMessage = robotPoses.size() != frames.size()
+            ? "机器人位姿数量与图像数量不一致"
+            : "左相机内参无效或有效位姿少于3帧";
         return result;
     }
 
@@ -698,44 +1045,10 @@ HandEyeResult calibrateHandEye(
         return result;
     }
 
-    cv::Mat map1;
-    cv::Mat map2;
-    cv::Mat K_forPnP;
-    cv::Mat distForPnP = cv::Mat::zeros(4, 1, CV_64F);
-    const bool canUseStereoRectification =
-        options.useStereoRectificationForHandEye &&
-        stereo.success &&
-        !stereo.R1.empty() &&
-        !stereo.P1.empty();
-
-    if (canUseStereoRectification)
-    {
-        cv::initUndistortRectifyMap(
-            monoLeft.cameraMatrix,
-            monoLeft.distCoeffs,
-            stereo.R1,
-            stereo.P1,
-            imageSize,
-            CV_16SC2,
-            map1,
-            map2);
-        K_forPnP = stereo.P1(cv::Rect(0, 0, 3, 3)).clone();
-        result.usedStereoRectification = true;
-    }
-    else
-    {
-        K_forPnP = cv::getOptimalNewCameraMatrix(monoLeft.cameraMatrix, monoLeft.distCoeffs, imageSize, 1, imageSize, 0);
-        cv::initUndistortRectifyMap(
-            monoLeft.cameraMatrix,
-            monoLeft.distCoeffs,
-            cv::Mat(),
-            K_forPnP,
-            imageSize,
-            CV_16SC2,
-            map1,
-            map2);
-        result.usedStereoRectification = false;
-    }
+    // Hand-eye is defined in the original left-camera coordinate system.
+    // Using stereo-rectified points here would return rectified-camera->flange
+    // while the saved field is named original-camera->flange.
+    result.usedStereoRectification = false;
 
     const cv::Size boardSize = boardSizeFromOptions(options);
     const std::vector<cv::Point3f> objectPoints =
@@ -746,7 +1059,7 @@ HandEyeResult calibrateHandEye(
     std::vector<cv::Mat> R_gripper_valid;
     std::vector<cv::Mat> t_gripper_valid;
     std::vector<int> sourceFrameIndices;
-    const int nFrames = std::min(static_cast<int>(frames.size()), static_cast<int>(robotPoses.size()));
+    const int nFrames = static_cast<int>(frames.size());
 
     for (int i = 0; i < nFrames; ++i)
     {
@@ -761,27 +1074,63 @@ HandEyeResult calibrateHandEye(
             continue;
         }
 
-        cv::Mat rectified;
-        cv::remap(image, rectified, map1, map2, cv::INTER_LINEAR);
         std::vector<cv::Point2f> corners;
-        if (!findChessboardCornersRobust(rectified, boardSize, options.searchWindow, corners))
+        bool cornerReversed = false;
+        bool cornerResolved = false;
+        if (!findChessboardCornersRobust(
+                image,
+                boardSize,
+                options.searchWindow,
+                corners,
+                &cornerReversed,
+                &cornerResolved))
         {
             mergeRetakeIndex(aggregate, frames[i].displayIndex);
             continue;
         }
 
+        FrameReport* report = findFrameReport(aggregate, frames[i].displayIndex);
+        if (report)
+        {
+            report->leftCornerOrderReversed = cornerReversed;
+            report->leftCornerOrderResolved = cornerResolved;
+        }
+        if (!cornerResolved)
+        {
+            markFrameIssue(aggregate, frames[i].displayIndex, "无法可靠确定棋盘180度方向");
+            continue;
+        }
+
         cv::Mat rvec;
         cv::Mat tvec;
-        const bool pnpOk = cv::solvePnP(objectPoints, corners, K_forPnP, distForPnP, rvec, tvec, false, cv::SOLVEPNP_ITERATIVE);
+        const bool pnpOk = cv::solvePnP(
+            objectPoints,
+            corners,
+            monoLeft.cameraMatrix,
+            monoLeft.distCoeffs,
+            rvec,
+            tvec,
+            false,
+            cv::SOLVEPNP_ITERATIVE);
         if (!pnpOk)
         {
             mergeRetakeIndex(aggregate, frames[i].displayIndex);
             continue;
         }
-        const double pnpRms = computeReprojectionRms(objectPoints, corners, rvec, tvec, K_forPnP, distForPnP);
+        const double pnpRms = computeReprojectionRms(
+            objectPoints,
+            corners,
+            rvec,
+            tvec,
+            monoLeft.cameraMatrix,
+            monoLeft.distCoeffs);
+        if (report)
+        {
+            report->pnpReprojectionRms = pnpRms;
+        }
         if (!std::isfinite(pnpRms) || pnpRms > 1.5)
         {
-            mergeRetakeIndex(aggregate, frames[i].displayIndex);
+            markFrameIssue(aggregate, frames[i].displayIndex, "PnP重投影 RMS 过高");
             continue;
         }
 
@@ -793,14 +1142,6 @@ HandEyeResult calibrateHandEye(
         t_gripper_valid.push_back(robotPoses[i].t_gripper2base);
         sourceFrameIndices.push_back(i);
 
-        for (FrameReport& report : aggregate.frames)
-        {
-            if (report.displayIndex == frames[i].displayIndex)
-            {
-                report.pnpReprojectionRms = pnpRms;
-                break;
-            }
-        }
     }
 
     result.validFrames = static_cast<int>(R_target2cam.size());
@@ -825,6 +1166,7 @@ HandEyeResult calibrateHandEye(
     };
 
     double bestScore = std::numeric_limits<double>::infinity();
+    HandEyeQuality bestQuality;
     for (const MethodCandidate& method : methods)
     {
         cv::Mat candidateR;
@@ -881,13 +1223,64 @@ HandEyeResult calibrateHandEye(
             result.rotMeanDeg = quality.rotStats.mean;
             result.rotStdDeg = quality.rotStats.stddev;
             result.rotMaxDeg = quality.rotStats.maxValue;
+            bestQuality = quality;
         }
     }
 
     if (!result.R_cam2flange.empty() && !result.t_cam2flange.empty())
     {
         result.T_cam2flange = makeHomogeneous(result.R_cam2flange, result.t_cam2flange);
-        result.success = true;
+        result.computed = isFiniteMatrix(result.R_cam2flange) &&
+            isFiniteMatrix(result.t_cam2flange) &&
+            isFiniteMatrix(result.T_cam2flange);
+    }
+
+    const MotionDiversity motion = evaluateMotionDiversity(R_gripper_valid);
+    result.motionDiversityPassed = motion.passed;
+    result.maxRelativeRotationDeg = motion.maxRelativeRotationDeg;
+    result.maxRotationAxisSeparationDeg = motion.maxAxisSeparationDeg;
+    result.success = result.computed && result.validFrames >= 8 && motion.passed &&
+        result.transMean <= options.handEyeTranslationMeanThresholdMm &&
+        result.transMax <= options.handEyeTranslationMaxThresholdMm &&
+        result.rotMeanDeg <= options.handEyeRotationMeanThresholdDeg &&
+        result.rotMaxDeg <= options.handEyeRotationMaxThresholdDeg;
+
+    if (!result.computed)
+    {
+        result.qualityMessage = "手眼求解未返回有限矩阵";
+    }
+    else if (result.validFrames < 8)
+    {
+        result.qualityMessage = "手眼有效帧少于8帧";
+    }
+    else if (!motion.passed)
+    {
+        result.qualityMessage = "机器人旋转主要集中在单一轴，手眼标定不可观";
+    }
+    else if (!result.success)
+    {
+        std::ostringstream message;
+        message << "手眼一致性未通过：平移均值/最大值="
+                << result.transMean << "/" << result.transMax
+                << " mm，旋转均值/最大值="
+                << result.rotMeanDeg << "/" << result.rotMaxDeg << " deg";
+        result.qualityMessage = message.str();
+    }
+
+    for (size_t i = 0; i < bestQuality.frameTransMean.size() && i < sourceFrameIndices.size(); ++i)
+    {
+        const int inputIndex = sourceFrameIndices[i];
+        FrameReport* report = findFrameReport(aggregate, frames[inputIndex].displayIndex);
+        if (report)
+        {
+            report->handEyeTranslationConsistencyMm = bestQuality.frameTransMean[i];
+            report->handEyeRotationConsistencyDeg = bestQuality.frameRotMean[i];
+        }
+        if (bestQuality.frameTransMean[i] > options.handEyeTranslationMaxThresholdMm ||
+            bestQuality.frameRotMean[i] > options.handEyeRotationMaxThresholdDeg)
+        {
+            markFrameIssue(aggregate, frames[inputIndex].displayIndex, "手眼位姿一致性过差");
+        }
     }
     return result;
 }
@@ -911,6 +1304,8 @@ CalibrationResult CalibrationCore::detectCorners(
     CalibrationResult result;
     const cv::Size boardSize = boardSizeFromOptions(options);
     addLog(result, "开始检测棋盘格角点。");
+    int unresolvedOrderCount = 0;
+    int reversedOrderCount = 0;
 
     for (const FrameInput& frame : frames)
     {
@@ -928,7 +1323,15 @@ CalibrationResult CalibrationCore::detectCorners(
             report.leftBlur = laplacianVariance(left);
             report.leftMean = meanIntensity(left);
             std::vector<cv::Point2f> corners;
-            report.leftCornersFound = findChessboardCornersRobust(left, boardSize, options.searchWindow, corners);
+            report.leftCornersFound = findChessboardCornersRobust(
+                left,
+                boardSize,
+                options.searchWindow,
+                corners,
+                &report.leftCornerOrderReversed,
+                &report.leftCornerOrderResolved);
+            unresolvedOrderCount += report.leftCornersFound && !report.leftCornerOrderResolved ? 1 : 0;
+            reversedOrderCount += report.leftCornerOrderReversed ? 1 : 0;
             report.leftPreview = drawCornerPreview(left, boardSize, corners, report.leftCornersFound);
         }
         if (!frame.rightPath.empty())
@@ -938,14 +1341,24 @@ CalibrationResult CalibrationCore::detectCorners(
             report.rightBlur = laplacianVariance(right);
             report.rightMean = meanIntensity(right);
             std::vector<cv::Point2f> corners;
-            report.rightCornersFound = findChessboardCornersRobust(right, boardSize, options.searchWindow, corners);
+            report.rightCornersFound = findChessboardCornersRobust(
+                right,
+                boardSize,
+                options.searchWindow,
+                corners,
+                &report.rightCornerOrderReversed,
+                &report.rightCornerOrderResolved);
+            unresolvedOrderCount += report.rightCornersFound && !report.rightCornerOrderResolved ? 1 : 0;
+            reversedOrderCount += report.rightCornerOrderReversed ? 1 : 0;
             report.rightPreview = drawCornerPreview(right, boardSize, corners, report.rightCornersFound);
         }
 
         const bool leftBad = !frame.leftPath.empty() &&
-            (!report.leftLoaded || !report.leftCornersFound || isQualitySuspicious(report.leftBlur, report.leftMean));
+            (!report.leftLoaded || !report.leftCornersFound || !report.leftCornerOrderResolved ||
+             isQualitySuspicious(report.leftBlur, report.leftMean));
         const bool rightBad = !frame.rightPath.empty() &&
-            (!report.rightLoaded || !report.rightCornersFound || isQualitySuspicious(report.rightBlur, report.rightMean));
+            (!report.rightLoaded || !report.rightCornersFound || !report.rightCornerOrderResolved ||
+             isQualitySuspicious(report.rightBlur, report.rightMean));
 
         report.recommendedRetake = leftBad || rightBad;
         if (report.recommendedRetake)
@@ -956,6 +1369,15 @@ CalibrationResult CalibrationCore::detectCorners(
         result.frames.push_back(report);
     }
 
+    if (reversedOrderCount > 0)
+    {
+        addLog(result, "已根据棋盘黑白格颜色自动统一180度方向。反向角点序列数量：" +
+            std::to_string(reversedOrderCount));
+    }
+    if (unresolvedOrderCount > 0)
+    {
+        addLog(result, "警告：存在无法可靠确定180度方向的角点序列。请使用一奇一偶内角点棋盘或带方向标记的标定板。");
+    }
     addLog(result, "棋盘格角点检测完成。");
     result.success = true;
     return result;
@@ -980,15 +1402,19 @@ CalibrationResult CalibrationCore::run(
     {
         addLog(result, "检测到双目输入，正在执行双目标定。");
         result.stereo = calibrateStereo(result, options, frames);
-        if (result.stereo.success)
+        if (result.stereo.computed)
         {
             result.monoLeft = result.stereo.left;
             result.monoRight = result.stereo.right;
-            addLog(result, "双目标定完成。");
+        }
+        if (result.stereo.success)
+        {
+            addLog(result, "双目标定完成且质量通过。");
         }
         else
         {
-            addLog(result, "双目标定已跳过或失败：有效图像对少于 8 对。");
+            addLog(result, "双目标定未通过质量检查：" +
+                (result.stereo.qualityMessage.empty() ? std::string("有效图像对少于8对") : result.stereo.qualityMessage));
         }
     }
 
@@ -1000,15 +1426,19 @@ CalibrationResult CalibrationCore::run(
         cv::Size imageSize;
         std::vector<int> sourceFrameIndices;
         collectMonoData(result, options, frames, true, objectPoints, imagePoints, imageSize, sourceFrameIndices);
-        result.monoLeft = calibrateMonoFromPoints("Left", objectPoints, imagePoints, imageSize);
-        markHighReprojectionFrames(result, sourceFrameIndices, result.monoLeft.frameRms, frames, true);
+        result.monoLeft = calibrateMonoFromPoints(
+            "Left", objectPoints, imagePoints, imageSize,
+            options.monoRmsThresholdPx, options.monoFrameRmsThresholdPx);
+        markHighReprojectionFrames(
+            result, sourceFrameIndices, result.monoLeft.frameRms, frames, true,
+            options.monoFrameRmsThresholdPx);
         if (result.monoLeft.success)
         {
             addLog(result, "左相机单目标定完成。");
         }
         else
         {
-            addLog(result, "左相机单目标定失败：有效帧少于 5 帧。");
+            addLog(result, "左相机单目标定失败或 RMS 超过质量门限。");
         }
     }
 
@@ -1020,8 +1450,12 @@ CalibrationResult CalibrationCore::run(
         cv::Size imageSize;
         std::vector<int> sourceFrameIndices;
         collectMonoData(result, options, frames, false, objectPoints, imagePoints, imageSize, sourceFrameIndices);
-        result.monoRight = calibrateMonoFromPoints("Right", objectPoints, imagePoints, imageSize);
-        markHighReprojectionFrames(result, sourceFrameIndices, result.monoRight.frameRms, frames, false);
+        result.monoRight = calibrateMonoFromPoints(
+            "Right", objectPoints, imagePoints, imageSize,
+            options.monoRmsThresholdPx, options.monoFrameRmsThresholdPx);
+        markHighReprojectionFrames(
+            result, sourceFrameIndices, result.monoRight.frameRms, frames, false,
+            options.monoFrameRmsThresholdPx);
         if (result.monoRight.success)
         {
             addLog(result, "右相机单目标定完成。");
@@ -1031,14 +1465,27 @@ CalibrationResult CalibrationCore::run(
     if (!robotPoses.empty())
     {
         addLog(result, "检测到机器人位姿，正在执行眼在手上手眼标定。");
-        result.handEye = calibrateHandEye(result, options, frames, robotPoses, result.monoLeft, result.stereo);
+        result.handEye = calibrateHandEye(result, options, frames, robotPoses, result.monoLeft);
+        if (result.handEye.computed && result.stereo.computed && isFiniteMatrix(result.stereo.R1))
+        {
+            cv::Mat T_rawFromRectified = cv::Mat::eye(4, 4, CV_64F);
+            const cv::Mat R_rawFromRectified = result.stereo.R1.t();
+            R_rawFromRectified.copyTo(T_rawFromRectified(cv::Rect(0, 0, 3, 3)));
+            result.handEye.T_rectifiedCam2flange =
+                result.handEye.T_cam2flange * T_rawFromRectified;
+            result.handEye.R_rectifiedCam2flange =
+                result.handEye.T_rectifiedCam2flange(cv::Rect(0, 0, 3, 3)).clone();
+            result.handEye.t_rectifiedCam2flange =
+                result.handEye.T_rectifiedCam2flange(cv::Rect(3, 0, 1, 3)).clone();
+        }
         if (result.handEye.success)
         {
-            addLog(result, "手眼标定完成。");
+            addLog(result, "手眼标定完成且质量通过。");
         }
         else
         {
-            addLog(result, "手眼标定失败或已跳过。");
+            addLog(result, "手眼标定未通过质量检查：" +
+                (result.handEye.qualityMessage.empty() ? std::string("求解失败") : result.handEye.qualityMessage));
         }
     }
     else
@@ -1051,7 +1498,11 @@ CalibrationResult CalibrationCore::run(
         std::unique(result.retakeFrameIndices.begin(), result.retakeFrameIndices.end()),
         result.retakeFrameIndices.end());
 
-    result.success = result.monoLeft.success || result.stereo.success || result.handEye.success;
+    const bool stereoRequired = hasRightImages(frames);
+    const bool handEyeRequired = !robotPoses.empty();
+    result.success = result.monoLeft.success &&
+        (!stereoRequired || result.stereo.success) &&
+        (!handEyeRequired || result.handEye.success);
     addLog(result, "标定流程结束。");
     return result;
 }
@@ -1097,7 +1548,14 @@ bool CalibrationCore::readRobotPoses(
 
         RobotPose pose;
         pose.t_gripper2base = (cv::Mat_<double>(3, 1) << x, y, z);
-        pose.R_gripper2base = angleToRotationMatrix(c, b, a, type);
+        if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) ||
+            !std::isfinite(a) || !std::isfinite(b) || !std::isfinite(c))
+        {
+            errorMessage = "机器人位姿文件第 " + std::to_string(lineNumber) + " 行包含非有限数值。";
+            poses.clear();
+            return false;
+        }
+        pose.R_gripper2base = angleToRotationMatrix(a, b, c, type);
         poses.push_back(pose);
     }
 
@@ -1111,6 +1569,7 @@ bool CalibrationCore::readRobotPoses(
 
 bool CalibrationCore::saveOpenCvYaml(
     const std::string& filePath,
+    const CalibrationOptions& options,
     const CalibrationResult& result,
     std::string& errorMessage)
 {
@@ -1120,6 +1579,23 @@ bool CalibrationCore::saveOpenCvYaml(
         errorMessage = "无法写入 YAML 文件。";
         return false;
     }
+
+    fs << "SchemaVersion" << 2;
+    fs << "OverallQualityPassed" << (result.success ? 1 : 0);
+    fs << "RobotPoseConvention" << poseTypeName(options.robotPoseType);
+    fs << "RobotRotationFormula" << poseRotationFormula(options.robotPoseType);
+    fs << "RobotPoseTransformMeaning" << "RobotPoseFrameToReferenceFrame";
+    fs << "HandEyeRawTransformMeaning" << "OriginalLeftCameraToRobotPoseFrame";
+    fs << "LegacyCam2FlangeFieldNote" << "If input poses are TCP/end poses, legacy cam2flange fields mean camera-to-TCP/end";
+    fs << "MonoRmsThresholdPx" << options.monoRmsThresholdPx;
+    fs << "MonoFrameRmsThresholdPx" << options.monoFrameRmsThresholdPx;
+    fs << "StereoRmsThresholdPx" << options.stereoRmsThresholdPx;
+    fs << "EpipolarErrorThresholdPx" << options.epipolarErrorThresholdPx;
+    fs << "FrameEpipolarErrorThresholdPx" << options.frameEpipolarErrorThresholdPx;
+    fs << "HandEyeTranslationMeanThresholdMm" << options.handEyeTranslationMeanThresholdMm;
+    fs << "HandEyeTranslationMaxThresholdMm" << options.handEyeTranslationMaxThresholdMm;
+    fs << "HandEyeRotationMeanThresholdDeg" << options.handEyeRotationMeanThresholdDeg;
+    fs << "HandEyeRotationMaxThresholdDeg" << options.handEyeRotationMaxThresholdDeg;
 
     if (result.monoLeft.success)
     {
@@ -1137,6 +1613,23 @@ bool CalibrationCore::saveOpenCvYaml(
         fs << "RightMeanFrameRMS" << result.monoRight.meanFrameRms;
         fs << "RightMaxFrameRMS" << result.monoRight.maxFrameRms;
     }
+    fs << "StereoComputed" << (result.stereo.computed ? 1 : 0);
+    fs << "StereoQualityPassed" << (result.stereo.success ? 1 : 0);
+    fs << "StereoQualityMessage" << result.stereo.qualityMessage;
+    fs << "StereoValidPairs" << result.stereo.validPairs;
+    fs << "StereoOrderResolvedPairs" << result.stereo.orderResolvedPairs;
+    fs << "RightCornerOrderReversedIndices" << "[";
+    for (int index : result.stereo.rightCornerOrderReversedIndices)
+    {
+        fs << index;
+    }
+    fs << "]";
+    fs << "RelativeCornerOrderAdjustedIndices" << "[";
+    for (int index : result.stereo.relativeCornerOrderAdjustedIndices)
+    {
+        fs << index;
+    }
+    fs << "]";
     if (result.stereo.success)
     {
         fs << "sc_R" << result.stereo.R;
@@ -1151,21 +1644,73 @@ bool CalibrationCore::saveOpenCvYaml(
         fs << "ImageSize" << result.stereo.imageSize;
         fs << "StereoRMS" << result.stereo.stereoRms;
         fs << "MeanEpipolarErrorPx" << result.stereo.meanEpipolarErrorPx;
+        fs << "MaxEpipolarErrorPx" << result.stereo.maxEpipolarErrorPx;
     }
+    else if (result.stereo.computed)
+    {
+        fs << "CandidateStereoR" << result.stereo.R;
+        fs << "CandidateStereoT" << result.stereo.T;
+        fs << "CandidateStereoRMS" << result.stereo.stereoRms;
+        fs << "CandidateMeanEpipolarErrorPx" << result.stereo.meanEpipolarErrorPx;
+        fs << "CandidateMaxEpipolarErrorPx" << result.stereo.maxEpipolarErrorPx;
+    }
+
+    fs << "HandEyeComputed" << (result.handEye.computed ? 1 : 0);
+    fs << "HandEyeQualityPassed" << (result.handEye.success ? 1 : 0);
+    fs << "HandEyeQualityMessage" << result.handEye.qualityMessage;
+    fs << "HandEyeMotionDiversityPassed" << (result.handEye.motionDiversityPassed ? 1 : 0);
+    fs << "HandEyeMaxRelativeRotationDeg" << result.handEye.maxRelativeRotationDeg;
+    fs << "HandEyeMaxRotationAxisSeparationDeg" << result.handEye.maxRotationAxisSeparationDeg;
     if (result.handEye.success)
     {
         fs << "R_cam2flange" << result.handEye.R_cam2flange;
         fs << "t_cam2flange" << result.handEye.t_cam2flange;
         fs << "T_cam2flange" << result.handEye.T_cam2flange;
+        if (!result.handEye.T_rectifiedCam2flange.empty())
+        {
+            fs << "R_rectifiedCam2flange" << result.handEye.R_rectifiedCam2flange;
+            fs << "t_rectifiedCam2flange" << result.handEye.t_rectifiedCam2flange;
+            fs << "T_rectifiedCam2flange" << result.handEye.T_rectifiedCam2flange;
+        }
         fs << "HandEyeScore" << result.handEye.score;
         fs << "HandEyeTransMean" << result.handEye.transMean;
+        fs << "HandEyeTransMax" << result.handEye.transMax;
         fs << "HandEyeRotMeanDeg" << result.handEye.rotMeanDeg;
+        fs << "HandEyeRotMaxDeg" << result.handEye.rotMaxDeg;
         fs << "HandEyeUsedStereoRectification" << (result.handEye.usedStereoRectification ? 1 : 0);
+    }
+    else if (result.handEye.computed)
+    {
+        fs << "CandidateR_cam2flange" << result.handEye.R_cam2flange;
+        fs << "CandidateT_cam2flange" << result.handEye.t_cam2flange;
+        if (!result.handEye.T_rectifiedCam2flange.empty())
+        {
+            fs << "CandidateT_rectifiedCam2flange" << result.handEye.T_rectifiedCam2flange;
+        }
+        fs << "CandidateHandEyeTransMean" << result.handEye.transMean;
+        fs << "CandidateHandEyeTransMax" << result.handEye.transMax;
+        fs << "CandidateHandEyeRotMeanDeg" << result.handEye.rotMeanDeg;
+        fs << "CandidateHandEyeRotMaxDeg" << result.handEye.rotMaxDeg;
     }
     fs << "RetakeFrameIndices" << "[";
     for (int index : result.retakeFrameIndices)
     {
         fs << index;
+    }
+    fs << "]";
+    fs << "FrameDiagnostics" << "[";
+    for (const FrameReport& frame : result.frames)
+    {
+        fs << "{";
+        fs << "Index" << frame.displayIndex;
+        fs << "LeftCornerOrderReversed" << (frame.leftCornerOrderReversed ? 1 : 0);
+        fs << "RightCornerOrderReversed" << (frame.rightCornerOrderReversed ? 1 : 0);
+        fs << "StereoEpipolarErrorPx" << frame.stereoEpipolarErrorPx;
+        fs << "HandEyeTranslationConsistencyMm" << frame.handEyeTranslationConsistencyMm;
+        fs << "HandEyeRotationConsistencyDeg" << frame.handEyeRotationConsistencyDeg;
+        fs << "RecommendedRetake" << (frame.recommendedRetake ? 1 : 0);
+        fs << "Message" << frame.message;
+        fs << "}";
     }
     fs << "]";
     fs.release();
@@ -1190,7 +1735,22 @@ bool CalibrationCore::saveTextReport(
     out << "Board rows: " << options.boardRows << "\n";
     out << "Square width mm: " << options.squareWidth << "\n";
     out << "Square height mm: " << options.squareHeight << "\n";
-    out << "Use stereo rectification for hand-eye: " << (options.useStereoRectificationForHandEye ? "yes" : "no") << "\n\n";
+    out << "Overall quality passed: " << (result.success ? "yes" : "no") << "\n";
+    out << "Robot pose convention: " << poseTypeName(options.robotPoseType) << "\n";
+    out << "Robot rotation formula: " << poseRotationFormula(options.robotPoseType) << "\n";
+    out << "Robot pose input/unit: X Y Z A B C / mm and degree\n";
+    out << "Robot pose transform meaning: selected robot pose frame -> reference frame\n";
+    out << "Hand-eye camera coordinate: original left camera (not stereo-rectified)\n";
+    out << "Legacy cam2flange note: when input poses are TCP/end poses, the result is camera -> TCP/end, not physical flange\n";
+    out << "Quality thresholds: mono RMS <= " << options.monoRmsThresholdPx
+        << " px (frame <= " << options.monoFrameRmsThresholdPx
+        << " px), stereo RMS <= " << options.stereoRmsThresholdPx
+        << " px, epipolar mean/frame <= " << options.epipolarErrorThresholdPx
+        << "/" << options.frameEpipolarErrorThresholdPx
+        << " px, hand-eye translation mean <= " << options.handEyeTranslationMeanThresholdMm
+        << " mm (max <= " << options.handEyeTranslationMaxThresholdMm
+        << " mm), rotation mean <= " << options.handEyeRotationMeanThresholdDeg
+        << " deg (max <= " << options.handEyeRotationMaxThresholdDeg << " deg)\n\n";
 
     out << "Logs:\n";
     for (const std::string& line : result.logs)
@@ -1202,11 +1762,13 @@ bool CalibrationCore::saveTextReport(
     appendMatrix(out, "CameraMatrix_L", result.monoLeft.cameraMatrix);
     appendMatrix(out, "DistCoeffs_L", result.monoLeft.distCoeffs);
     out << "Left RMS: " << result.monoLeft.rms << "\n";
+    out << "Left quality passed: " << (result.monoLeft.success ? "yes" : "no") << "\n";
     out << "Left valid frames: " << result.monoLeft.validFrames << "\n\n";
 
     appendMatrix(out, "CameraMatrix_R", result.monoRight.cameraMatrix);
     appendMatrix(out, "DistCoeffs_R", result.monoRight.distCoeffs);
     out << "Right RMS: " << result.monoRight.rms << "\n";
+    out << "Right quality passed: " << (result.monoRight.success ? "yes" : "no") << "\n";
     out << "Right valid frames: " << result.monoRight.validFrames << "\n\n";
 
     appendMatrix(out, "Stereo R", result.stereo.R);
@@ -1214,13 +1776,40 @@ bool CalibrationCore::saveTextReport(
     appendMatrix(out, "Stereo E", result.stereo.E);
     appendMatrix(out, "Stereo F", result.stereo.F);
     out << "Stereo RMS: " << result.stereo.stereoRms << "\n";
-    out << "Mean epipolar error px: " << result.stereo.meanEpipolarErrorPx << "\n\n";
+    out << "Mean/max epipolar error px: " << result.stereo.meanEpipolarErrorPx
+        << " / " << result.stereo.maxEpipolarErrorPx << "\n";
+    out << "Stereo computed / quality passed: "
+        << (result.stereo.computed ? "yes" : "no") << " / "
+        << (result.stereo.success ? "yes" : "no") << "\n";
+    out << "Stereo quality message: " << result.stereo.qualityMessage << "\n";
+    out << "Corner order resolved pairs: " << result.stereo.orderResolvedPairs
+        << " / " << result.stereo.validPairs << "\n";
+    out << "Right corner order reversed frame indices:";
+    for (int index : result.stereo.rightCornerOrderReversedIndices)
+    {
+        out << " " << index;
+    }
+    out << "\nRelative left/right 180-degree adjustments:";
+    for (int index : result.stereo.relativeCornerOrderAdjustedIndices)
+    {
+        out << " " << index;
+    }
+    out << "\n\n";
 
     appendMatrix(out, "R_cam2flange", result.handEye.R_cam2flange);
     appendMatrix(out, "t_cam2flange", result.handEye.t_cam2flange);
     appendMatrix(out, "T_cam2flange", result.handEye.T_cam2flange);
+    appendMatrix(out, "T_rectifiedCam2flange", result.handEye.T_rectifiedCam2flange);
     out << "Hand-eye method: " << result.handEye.methodName << "\n";
     out << "Hand-eye valid frames: " << result.handEye.validFrames << "\n";
+    out << "Hand-eye computed / quality passed: "
+        << (result.handEye.computed ? "yes" : "no") << " / "
+        << (result.handEye.success ? "yes" : "no") << "\n";
+    out << "Hand-eye quality message: " << result.handEye.qualityMessage << "\n";
+    out << "Hand-eye motion diversity passed: "
+        << (result.handEye.motionDiversityPassed ? "yes" : "no")
+        << ", max relative rotation deg: " << result.handEye.maxRelativeRotationDeg
+        << ", max axis separation deg: " << result.handEye.maxRotationAxisSeparationDeg << "\n";
     out << "Hand-eye translation mean/std/max mm: "
         << result.handEye.transMean << " / "
         << result.handEye.transStd << " / "
@@ -1245,12 +1834,14 @@ bool CalibrationCore::saveTextReport(
     }
 
     out << "\nFrame details:\n";
-    out << "Index,LeftFound,RightFound,LeftBlur,RightBlur,LeftMean,RightMean,LeftRMS,RightRMS,PnPRMS,Retake,Message\n";
+    out << "Index,LeftFound,RightFound,LeftOrderReversed,RightOrderReversed,LeftBlur,RightBlur,LeftMean,RightMean,LeftRMS,RightRMS,PnPRMS,StereoEpipolar,HandEyeTrans,HandEyeRot,Retake,Message\n";
     for (const FrameReport& frame : result.frames)
     {
         out << frame.displayIndex << ","
             << frame.leftCornersFound << ","
             << frame.rightCornersFound << ","
+            << frame.leftCornerOrderReversed << ","
+            << frame.rightCornerOrderReversed << ","
             << frame.leftBlur << ","
             << frame.rightBlur << ","
             << frame.leftMean << ","
@@ -1258,6 +1849,9 @@ bool CalibrationCore::saveTextReport(
             << frame.leftReprojectionRms << ","
             << frame.rightReprojectionRms << ","
             << frame.pnpReprojectionRms << ","
+            << frame.stereoEpipolarErrorPx << ","
+            << frame.handEyeTranslationConsistencyMm << ","
+            << frame.handEyeRotationConsistencyDeg << ","
             << frame.recommendedRetake << ","
             << frame.message << "\n";
     }
